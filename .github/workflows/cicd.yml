@@ -1,0 +1,213 @@
+name: CI/CD
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  NODE_VERSION: "20"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  DEPLOY_TARGET: vercel
+
+jobs:
+  # 1) CHECKOUT
+  checkout:
+    name: 1) Checkout
+    if: ${{ github.event.action != 'closed' || (github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+    outputs:
+      ref: ${{ github.sha }}
+
+  # 2) ANALYZE
+  analyze:
+    name: 2) Analyze (Lint/Typecheck/Test/SonarCloud)
+    needs: checkout
+    if: ${{ github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "yarn"
+
+      - name: Install deps
+        run: yarn install --frozen-lockfile
+
+      - name: Lint
+        run: yarn lint --if-present
+
+      - name: Typecheck
+        run: yarn typecheck --if-present
+
+      - name: Unit tests
+        run: yarn test --if-present -- --ci
+
+      - name: SonarCloud Scan
+        uses: SonarSource/sonarcloud-github-action@v2
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # 3) BUILD
+  build:
+    name: 3) Build (Docker)
+    needs: checkout
+    if: >
+      ${{
+        github.event.action == 'closed' &&
+        github.event.pull_request.merged == true &&
+        github.event.pull_request.base.ref == 'main'
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ github.sha }}
+            type=raw,value=latest
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # 4) PUSH
+  push:
+    name: 4) Push (GHCR)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ github.sha }}
+            type=raw,value=latest
+
+      - name: Build & Push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # 5a) DEPLOY Vercel
+  deploy-vercel:
+    name: 5) Deploy (Vercel)
+    needs: push
+    if: ${{ env.DEPLOY_TARGET == 'vercel' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Vercel
+        id: vercel
+        uses: amondnet/vercel-action@v25
+        with:
+          vercel-token: ${{ secrets.VERCEL_TOKEN }}
+          vercel-org-id: ${{ secrets.VERCEL_ORG_ID }}
+          vercel-project-id: ${{ secrets.VERCEL_PROJECT_ID }}
+          working-directory: .
+          prod: true
+
+  # 5b) DEPLOY Kubernetes
+  deploy-k8s:
+    name: 5) Deploy (Kubernetes)
+    needs: push
+    if: ${{ env.DEPLOY_TARGET == 'k8s' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "latest"
+
+      - name: Kubeconfig
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Render manifests
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          sed -e "s#{{IMAGE}}#${IMAGE}#g" k8s/deployment.tpl.yaml > k8s/deployment.yaml
+          cat k8s/deployment.yaml
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml || true
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deploy/your-app -n your-namespace --timeout=120s
+
+  # 6) NOTIFY
+  notify:
+    name: 6) Notify (Discord)
+    needs: [push, deploy-vercel, deploy-k8s]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compose message
+        id: msg
+        run: |
+          STATUS="✅ Success"
+          if [ "${{ needs.push.result }}" != "success" ]; then STATUS="❌ Failed"; fi
+          if [ "${{ env.DEPLOY_TARGET }}" == "vercel" ] && [ "${{ needs.deploy-vercel.result }}" != "success" ]; then STATUS="❌ Failed"; fi
+          if [ "${{ env.DEPLOY_TARGET }}" == "k8s" ] && [ "${{ needs.deploy-k8s.result }}" != "success" ]; then STATUS="❌ Failed"; fi
+          TEXT="${STATUS} • $GITHUB_REPOSITORY\nTarget: ${DEPLOY_TARGET}\nRun: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "payload={\"content\":\"$TEXT\"}" >> $GITHUB_OUTPUT
+
+      - name: Send to Discord
+        run: |
+          curl -H "Content-Type: application/json" \
+               -d '${{ steps.msg.outputs.payload }}' \
+               ${{ secrets.DISCORD_WEBHOOK }}
